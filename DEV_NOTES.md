@@ -66,3 +66,33 @@ Append-only log of decisions and why. Newest last. The full design notes live in
 - **Found.** The v0.2.2 release went out signed with "Apple Development", not Developer ID,
   and not notarized (`ALLOW_DEV_SIGN`). Gatekeeper rejects its DMG on other Macs. The Developer
   ID cert and the notary profile now exist, so the next `scripts/release.sh` signs correctly.
+
+## 2026-11-23: plan billing state (standing)
+
+- **Found.** Matyas's cernymatyas plan stopped working, but the account still showed and still
+  counted in the pool as Ultra. The keychain and `.claude.json` still showed Max 20x, because
+  sign-in writes the plan and nothing updates it. `/api/oauth/profile` returned
+  `subscription_status: past_due` and a Stripe invoice URL. Usage numbers stayed at the last reading.
+- **Decision: a standing check per login.** `AccountStanding` (CClimitCore/Standing.swift) reads
+  the profile endpoint. It maps Stripe states to active, trial, payment failed (past_due, unpaid,
+  incomplete), paused, ended (canceled, incomplete_expired), and no plan (no status, free org).
+  An unknown status counts as active, so the check never raises a false alarm.
+- **Cadence.** Every 6 h while the plan is paid, every 30 min while it is held, so a paid invoice
+  shows soon. A failed check waits 1 h and keeps the last answer. The answer is saved to
+  `standing<suffix>.json`, so a relaunch shows it at once.
+- **Sources.** Direct mode uses the token it already reads. Proxy accounts use the proxy's
+  `api-call`, which now takes any URL. The "Through Claude Code" mode without a proxy reads no
+  token, so it gets no standing check.
+- **Effects.** A plan that is not paid stays out of the pool and its bars. Its row dims and shows
+  "Payment failed", "Plan paused", "Plan ended" or "No plan". The single-account view shows a
+  banner with Pay Invoice (Stripe link) or Open Billing. One notification fires per change.
+  Ended and no-plan logins hide by default, using the same rule as dormant logins. The profile
+  also gives the current plan, so the badge and pool weight follow an upgrade or downgrade.
+  For a login with no plan, the misleading setup-token advice no longer shows.
+- **Fixed after the audit.** A hidden account is not polled. So an account hidden because its
+  plan ended now gets the billing check alone at each discovery, and a resubscribe shows it
+  again. A user's own hide is left alone. A standing older than 24 h counts for nothing, so a
+  check that cannot run (Claude Code source, proxy gone) never holds an account out forever.
+  A held account's frozen numbers raise no alerts or notifications. Settings has the Pay
+  Invoice button too. A state change re-sorts visibility at once.
+- Debug: `cclimit-dump --standing`.

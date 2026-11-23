@@ -83,6 +83,18 @@ public struct CLIProxyClient: Sendable {
     /// The usage endpoint's full payload for one login, per-model windows included.
     /// Spends that login's usage-endpoint budget, the same one Claude Code's `/usage` uses.
     public func usage(authIndex: String, userAgentVersion: String) async throws -> UsageSnapshot {
+        try Self.parseAPICall(await apiCall(authIndex: authIndex, url: UsageClient.endpoint, userAgentVersion: userAgentVersion))
+    }
+
+    /// The login's plan and billing state from `/api/oauth/profile`.
+    public func standing(authIndex: String, userAgentVersion: String, now: Date = Date()) async throws -> AccountStanding {
+        let data = try await apiCall(authIndex: authIndex, url: ProfileClient.endpoint, userAgentVersion: userAgentVersion)
+        let answer = try Self.unwrapAPICall(data)
+        return try ProfileClient.standing(status: answer.status, body: answer.body, retryAfter: answer.retryAfter, now: now)
+    }
+
+    /// Makes the proxy send a GET to an Anthropic endpoint with this login's token.
+    private func apiCall(authIndex: String, url: URL, userAgentVersion: String) async throws -> Data {
         var request = request("api-call")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -90,7 +102,7 @@ public struct CLIProxyClient: Sendable {
         let body: [String: Any] = [
             "auth_index": authIndex,
             "method": "GET",
-            "url": UsageClient.endpoint.absoluteString,
+            "url": url.absoluteString,
             "header": [
                 "Authorization": "Bearer $TOKEN$",
                 "anthropic-beta": "oauth-2025-04-20",
@@ -99,8 +111,7 @@ public struct CLIProxyClient: Sendable {
             ],
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let data = try await send(request)
-        return try Self.parseAPICall(data)
+        return try await send(request)
     }
 
     private func send(_ request: URLRequest) async throws -> Data {
@@ -183,8 +194,8 @@ public struct CLIProxyClient: Sendable {
         }
     }
 
-    /// `api-call` answers 200 with the upstream status and body inside.
-    static func parseAPICall(_ data: Data) throws -> UsageSnapshot {
+    /// `api-call` answers 200 with the upstream status, headers and body inside.
+    static func unwrapAPICall(_ data: Data) throws -> (status: Int, body: Data, retryAfter: TimeInterval?) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw UsageError.schemaChanged("proxy api-call answer is not JSON")
         }
@@ -197,21 +208,25 @@ public struct CLIProxyClient: Sendable {
         } else {
             body = Data()
         }
-        switch status {
+        let headers = root["header"] as? [String: Any]
+        let raw = headers?.first { $0.key.lowercased() == "retry-after" }?.value
+        let value = (raw as? [String])?.first ?? (raw as? String)
+        return (status, body, value.flatMap(TimeInterval.init))
+    }
+
+    static func parseAPICall(_ data: Data) throws -> UsageSnapshot {
+        let answer = try unwrapAPICall(data)
+        switch answer.status {
         case 200:
             do {
-                return try UsageJSON.decoder().decode(UsageSnapshot.self, from: body)
+                return try UsageJSON.decoder().decode(UsageSnapshot.self, from: answer.body)
             } catch {
                 throw UsageError.schemaChanged("decode failed: \(error)")
             }
         case 401: throw UsageError.unauthorized
         case 403: throw UsageError.forbidden
-        case 429:
-            let headers = root["header"] as? [String: Any]
-            let raw = headers?.first { $0.key.lowercased() == "retry-after" }?.value
-            let value = (raw as? [String])?.first ?? (raw as? String)
-            throw UsageError.rateLimited(retryAfter: value.flatMap(TimeInterval.init))
-        default: throw UsageError.schemaChanged("usage endpoint via proxy: HTTP \(status)")
+        case 429: throw UsageError.rateLimited(retryAfter: answer.retryAfter)
+        default: throw UsageError.schemaChanged("usage endpoint via proxy: HTTP \(answer.status)")
         }
     }
 

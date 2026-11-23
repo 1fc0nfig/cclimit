@@ -448,7 +448,7 @@ private struct LayoutSettings: View {
                                 .foregroundStyle(.tertiary)
                             Text(state.name(for: monitor.account))
                             Spacer()
-                            if let plan = monitor.account.plan.label {
+                            if let plan = monitor.plan.label {
                                 Text(plan)
                                     .foregroundStyle(.secondary)
                             }
@@ -743,7 +743,7 @@ private struct AccountSettingsRow: View {
     private var details: String {
         var parts: [String] = []
         if let email = account.email { parts.append(email) }
-        if let plan = account.plan.label { parts.append(plan) }
+        if let plan = monitor.plan.label { parts.append(plan) }
         if let dir = account.configDir, !account.isDefault {
             parts.append(dir.path.replacingOccurrences(
                 of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
@@ -762,6 +762,7 @@ private struct AccountSettingsRow: View {
         if account.isDormant(), let expired = account.tokenExpiresAt {
             return "Unused since \(expired.formatted(date: .abbreviated, time: .omitted)) — the token has expired."
         }
+        if let message = monitor.standing?.message { return message }
         return monitor.health.shortMessage
     }
 
@@ -786,6 +787,11 @@ private struct AccountSettingsRow: View {
                     Text(status)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
+                }
+                if let standing = monitor.standing, let url = standing.actionURL, let title = standing.actionTitle {
+                    Button(title) { NSWorkspace.shared.open(url) }
+                        .controlSize(.small)
+                        .padding(.top, 2)
                 }
             }
             Spacer()

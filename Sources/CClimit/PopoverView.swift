@@ -109,7 +109,7 @@ struct PopoverView: View {
             Group {
                 if state.showsPool {
                     Text("\(state.visibleMonitors.count) accounts")
-                } else if let plan = state.selectedMonitor?.account.plan.label {
+                } else if let plan = state.selectedMonitor?.plan.label {
                     Text(plan)
                 }
             }
@@ -288,6 +288,10 @@ private struct AccountDetail: View {
             .padding(.top, -2)
         }
 
+        if let standing = monitor.standing, let message = standing.message {
+            StandingBanner(standing: standing, message: message)
+        }
+
         if let message = monitor.healthMessage {
             HealthBanner(message: message)
         }
@@ -381,7 +385,7 @@ private struct PoolView: View {
                         Image(systemName: "info.circle")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                            .help("Each account counts by its plan size: an Ultra login weighs four times a Max 5x one. The 5-hour window and each model limit pool only the accounts that have them. Resets show when the first account frees up.")
+                            .help("Each account counts by its plan size: an Ultra login weighs four times a Max 5x one. The 5-hour window and each model limit pool only the accounts that have them. Resets show when the first account frees up. An account whose plan is not paid stays out.")
                         Spacer()
                     }
                     ForEach(limits, id: \.self) { row($0, pooled: pooled) }
@@ -391,7 +395,7 @@ private struct PoolView: View {
             Module { FetchingRow() }
         }
 
-        let alerts = !(ForecastStyle(rawValue: forecastStyleRaw)?.showsText ?? false) ? [] : monitors.flatMap { AccountAlerts.lines(for: $0, name: state.shortName(for: $0.account), now: now) }
+        let alerts = !(ForecastStyle(rawValue: forecastStyleRaw)?.showsText ?? false) ? [] : state.pooledMonitors.flatMap { AccountAlerts.lines(for: $0, name: state.shortName(for: $0.account), now: now) }
         if !alerts.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(alerts.prefix(3), id: \.self) { line in
@@ -454,7 +458,7 @@ private struct PoolView: View {
     /// One slice of the pooled bar per account that has this limit, as wide as its plan
     /// weighs in the pool. The slices fill to the same total as the pooled reading.
     private func segments(_ id: String) -> [PoolSegment] {
-        let parts = state.visibleMonitors.compactMap { monitor -> PoolSegment? in
+        let parts = state.pooledMonitors.compactMap { monitor -> PoolSegment? in
             guard let snapshot = monitor.snapshot else { return nil }
             let window: UsageWindow?
             switch id {
@@ -468,7 +472,7 @@ private struct PoolView: View {
             guard let utilization = window?.utilization else { return nil }
             return PoolSegment(
                 id: monitor.id, name: state.shortName(for: monitor.account),
-                weight: monitor.account.plan.weight, utilization: utilization,
+                weight: monitor.plan.weight, utilization: utilization,
                 projection: monitor.projections[id])
         }
         return parts
@@ -542,7 +546,7 @@ private struct AccountSummaryRow: View {
                 HStack(spacing: 6) {
                     Text(name)
                         .lineLimit(1)
-                    if let plan = monitor.account.plan.label {
+                    if let plan = monitor.plan.label {
                         Text(plan)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
@@ -555,7 +559,7 @@ private struct AccountSummaryRow: View {
                         Text(meterNote)
                             .font(.caption)
                             .lineLimit(1)
-                    } else if let problem = monitor.health.shortMessage {
+                    } else if let problem = monitor.standing?.shortMessage ?? monitor.health.shortMessage {
                         Text(problem)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -573,8 +577,9 @@ private struct AccountSummaryRow: View {
                             onHover: { meterNote = $0 })
                     }
                 }
-                // Last-known numbers stay readable but recede while the account is failing.
-                .opacity(monitor.health.isError ? 0.5 : 1)
+                // Last-known numbers stay readable but recede while the account is failing
+                // or sits out of the pool.
+                .opacity(monitor.health.isError || !monitor.countsInPool ? 0.5 : 1)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -679,6 +684,36 @@ private struct HealthBanner: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// A plan Anthropic no longer bills: what happened, and one button to fix it.
+private struct StandingBanner: View {
+    let standing: AccountStanding
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "creditcard")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                if let short = standing.shortMessage {
+                    Text(short)
+                        .font(.caption.weight(.semibold))
+                }
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let url = standing.actionURL, let title = standing.actionTitle {
+                    Button(title) { NSWorkspace.shared.open(url) }
+                        .controlSize(.small)
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(8)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))

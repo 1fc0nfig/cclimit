@@ -94,11 +94,18 @@ final class AppState: ObservableObject {
 
     func isVisible(_ account: ClaudeAccount) -> Bool {
         if let override = visibilityOverrides[account.id] { return override }
-        // A dormant login hides by default, but only while another login is live: an app
-        // with every account hidden shows nothing and explains nothing.
-        return !account.isDormant()
-            || !monitors.contains { $0.account.id != account.id && !$0.account.isDormant() }
+        // A dormant login, or one whose plan ended, hides by default, but only while another
+        // login is live: an app with every account hidden shows nothing and explains nothing.
+        return isLive(account) || !monitors.contains { $0.account.id != account.id && isLive($0.account) }
     }
+
+    private func isLive(_ account: ClaudeAccount) -> Bool {
+        guard !account.isDormant() else { return false }
+        return monitors.first { $0.id == account.id }?.standing?.hidesByDefault != true
+    }
+
+    /// Visible accounts whose plan is paid for: the ones the pool adds up.
+    var pooledMonitors: [AccountMonitor] { visibleMonitors.filter(\.countsInPool) }
 
     func setVisible(_ visible: Bool, for account: ClaudeAccount) {
         visibilityOverrides[account.id] = visible
@@ -228,8 +235,8 @@ final class AppState: ObservableObject {
 
     /// Capacity-weighted across the visible accounts that have a reading.
     var pooledSnapshot: UsageSnapshot? {
-        AccountPool.combine(visibleMonitors.compactMap { monitor in
-            monitor.snapshot.map { AccountPool.Member(snapshot: $0, weight: monitor.account.plan.weight) }
+        AccountPool.combine(pooledMonitors.compactMap { monitor in
+            monitor.snapshot.map { AccountPool.Member(snapshot: $0, weight: monitor.plan.weight) }
         })
     }
 
@@ -281,7 +288,19 @@ final class AppState: ObservableObject {
     /// state and backoff must survive), adds new ones, and stops the ones that are gone.
     func rediscover() {
         lastDiscovery = Date()
-        Task { await discoverAndApply() }
+        Task {
+            await discoverAndApply()
+            await checkHiddenStandings()
+        }
+    }
+
+    /// Accounts hidden only because their plan ended still get the billing check, at its own
+    /// slow pace, so a resubscribe shows them again. A user's own hide is left alone.
+    private func checkHiddenStandings() async {
+        for monitor in monitors where visibilityOverrides[monitor.id] == nil
+            && monitor.standing?.hidesByDefault == true && !isVisible(monitor.account) {
+            await monitor.checkStandingWhileHidden()
+        }
     }
 
     @discardableResult
@@ -528,6 +547,10 @@ final class AppState: ObservableObject {
                 forwarding[account.id] = monitor.objectWillChange.sink { [weak self] _ in
                     self?.objectWillChange.send()
                 }
+                monitor.onStandingChange = { [weak self] in
+                    self?.syncRunning()
+                    self?.syncLabels()
+                }
                 next.append(monitor)
             }
         }
@@ -664,8 +687,7 @@ extension AppState {
         let demo: [(ClaudeAccount, UsageSnapshot?, Health)] = [
             (account("aaaaaaaa", "Work", "matyas@acme.com", .max20x), snap(nil, 44, fable: 78), .ok),
             (account("bbbbbbbb", "Personal", "matyas@mailnail.com", .max5x), snap(12, 38, fable: nil), .ok),
-            (account("cccccccc", "Client", "dev@client.io", .pro), snap(93, 71, fable: nil),
-             .rateLimited(retryAfter: 600)),
+            (account("cccccccc", "Client", "dev@client.io", .pro), snap(93, 71, fable: nil), .ok),
         ]
         replacedLogins = [ReplacedLogin(
             accountID: ClaudeAccount.defaultID, accountUUID: "old", email: "matyas@mailnail.com",
@@ -675,6 +697,11 @@ extension AppState {
             monitor.snapshot = snapshot
             monitor.health = health
             monitor.lastUpdated = now.addingTimeInterval(-20)
+            if account.id == "cccccccc" {
+                monitor.setDemoStanding(AccountStanding(
+                    status: .paymentFailed, organizationType: "claude_pro", rateLimitTier: nil,
+                    invoiceURL: URL(string: "https://invoice.stripe.com/i/demo"), checkedAt: now))
+            }
             switch account.id {
             case "aaaaaaaa":
                 monitor.projections = [

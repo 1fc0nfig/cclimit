@@ -97,6 +97,18 @@ final class AccountMonitor: ObservableObject, Identifiable {
     /// When the per-model (e.g. Fable) data was last fetched fresh from the usage endpoint.
     /// May lag `lastUpdated` (the always-fresh probe) when that endpoint is rate limited.
     @Published var perModelUpdated: Date?
+    /// Whether Anthropic still bills this login's plan, as last checked. Kept across launches.
+    /// Read `standing`, which drops an answer too old to trust.
+    @Published private(set) var lastStanding: AccountStanding?
+    /// Called when the billing state changes, so `AppState` can re-sort visibility at once.
+    var onStandingChange: (() -> Void)?
+
+    /// A check that could not be repeated for a day (usage source switched to Claude Code,
+    /// proxy gone) no longer holds the account out of the pool or hides it.
+    var standing: AccountStanding? {
+        guard let lastStanding, Date().timeIntervalSince(lastStanding.checkedAt) < 24 * 3600 else { return nil }
+        return lastStanding
+    }
 
     struct WeeklyForecast: Identifiable, Equatable {
         let name: String        // "Weekly cap" or a model name
@@ -138,6 +150,12 @@ final class AccountMonitor: ObservableObject, Identifiable {
     /// contact re-triggers its penalty and retrying at a fixed cadence never lets it recover.
     private var perModelConsecutive429 = 0
     private var credentials: ChainedCredentialSource
+    private let standingFile: URL
+    /// When the profile may be asked again after a failed check.
+    private var standingRetryAt: Date?
+    /// A paid plan changes rarely. A held one is checked often, so a paid invoice shows soon.
+    private static let standingInterval: TimeInterval = 6 * 3600
+    private static let standingIntervalWhileHeld: TimeInterval = 30 * 60
     /// In-memory only (product.md §5). Reads go through `/usr/bin/security`, which the item's
     /// ACL always trusts, so they never prompt. Caching still saves a subprocess per poll:
     /// re-read only on expiry or 401.
@@ -167,6 +185,9 @@ final class AccountMonitor: ObservableObject, Identifiable {
             .appendingPathComponent("CClimit", isDirectory: true)
         sampleStore = SampleStore(fileURL: dir.appendingPathComponent("samples\(account.storageSuffix).jsonl"))
         perModelStore = PerModelStore(fileURL: dir.appendingPathComponent("per-model\(account.storageSuffix).json"))
+        standingFile = dir.appendingPathComponent("standing\(account.storageSuffix).json")
+        lastStanding = (try? Data(contentsOf: standingFile))
+            .flatMap { try? JSONDecoder().decode(AccountStanding.self, from: $0) }
         credentials = Self.credentials(for: account)
         notifier = Notifier(keySuffix: account.storageSuffix)
         transcripts = TranscriptReports(index: Self.transcriptIndex(for: account))
@@ -233,7 +254,8 @@ final class AccountMonitor: ObservableObject, Identifiable {
         let archive = Self.dataDir.appendingPathComponent("Replaced", isDirectory: true)
         try? fm.createDirectory(at: archive, withIntermediateDirectories: true)
         let suffix = account.storageSuffix
-        for name in ["samples\(suffix).jsonl", "per-model\(suffix).json", "transcripts\(suffix).plist"] {
+        for name in ["samples\(suffix).jsonl", "per-model\(suffix).json", "transcripts\(suffix).plist",
+                     "standing\(suffix).json"] {
             let file = Self.dataDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: file.path) else { continue }
             try? fm.moveItem(at: file, to: archive.appendingPathComponent("\(stamp)-\(name)"))
@@ -244,9 +266,23 @@ final class AccountMonitor: ObservableObject, Identifiable {
         }
     }
 
+    /// The plan Anthropic bills now, falling back to the one stored at sign-in.
+    var plan: PlanTier {
+        guard let fresh = standing?.plan, fresh != .unknown, standing?.status != .noSubscription else {
+            return account.plan
+        }
+        return fresh
+    }
+
+    /// A plan nobody pays for adds no capacity to the pool.
+    var countsInPool: Bool { standing?.countsInPool ?? true }
+
     /// The banner text. A second login refreshes through its own config dir, so the generic
     /// "use `claude` once" advice would point at the wrong account.
     var healthMessage: String? {
+        // A plan nobody pays for gets a 403. The standing banner explains it, and the
+        // scope advice would mislead.
+        if !countsInPool, health == .forbidden { return nil }
         guard !account.isDefault else { return health.message }
         let command = account.configDir.map { "`CLAUDE_CONFIG_DIR=\(Self.tildePath($0)) claude`" }
             ?? "Claude Code with this account"
@@ -380,6 +416,24 @@ final class AccountMonitor: ObservableObject, Identifiable {
         wake()
     }
 
+    /// The billing check alone, for an account hidden because its plan ended: a hidden
+    /// account is not polled, and a resubscribe must still bring it back.
+    func checkStandingWhileHidden() async {
+        guard !isRunning else { return }
+        let now = Date()
+        if let index = account.proxyAuthIndex, ProxyHub.shared.isConfigured {
+            await updateStanding(now: now) {
+                try await ProxyHub.shared.standing(authIndex: index, userAgentVersion: AccountMonitor.ua, now: now)
+            }
+            return
+        }
+        guard !readsThroughClaudeCode, !account.isProxyOnly else { return }
+        let source = credentials
+        guard let creds = try? await Task.detached(priority: .utility, operation: { try source.load() }).value
+        else { return }
+        await updateStanding(now: now) { try await ProfileClient(userAgentVersion: AccountMonitor.ua).fetch(token: creds.accessToken) }
+    }
+
     // MARK: - Poll cycle
 
     func pollOnce() async {
@@ -442,6 +496,34 @@ final class AccountMonitor: ObservableObject, Identifiable {
             Log.poll.error("[\(self.accountID, privacy: .public)] probe threw non-UsageError: \(String(describing: error), privacy: .public)")
             health = .offline
             pollState.recordFailure()
+        }
+        let token = creds.accessToken
+        await updateStanding(now: now) { try await ProfileClient(userAgentVersion: AccountMonitor.ua).fetch(token: token) }
+    }
+
+    /// Asks for the plan's billing state when it is due. A failed check keeps the last one.
+    private func updateStanding(now: Date, fetch: () async throws -> AccountStanding) async {
+        if let retry = standingRetryAt, now < retry { return }
+        if let last = lastStanding {
+            let interval = last.countsInPool ? Self.standingInterval : Self.standingIntervalWhileHeld
+            guard now.timeIntervalSince(last.checkedAt) >= interval else { return }
+        }
+        do {
+            let fresh = try await fetch()
+            guard !Task.isCancelled else { return }
+            standingRetryAt = nil
+            Log.poll.notice("[\(self.accountID, privacy: .public)] standing \(fresh.status.rawValue, privacy: .public) · \(fresh.organizationType ?? "-", privacy: .public) \(fresh.rateLimitTier ?? "-", privacy: .public)")
+            let changed = fresh.status != standing?.status
+            lastStanding = fresh
+            if let data = try? JSONEncoder().encode(fresh) { try? data.write(to: standingFile, options: .atomic) }
+            if changed {
+                notifier.standingChanged(fresh, accountLabel: notificationLabel)
+                onStandingChange?()
+            }
+        } catch {
+            // A 429 or an outage here must not cost the usage poll anything: wait an hour.
+            standingRetryAt = now.addingTimeInterval(3600)
+            Log.poll.notice("[\(self.accountID, privacy: .public)] standing check failed: \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -508,6 +590,10 @@ final class AccountMonitor: ObservableObject, Identifiable {
         } catch {
             health = .offline
             pollState.recordFailure()
+        }
+        guard !Task.isCancelled else { return }
+        await updateStanding(now: now) {
+            try await hub.standing(authIndex: authIndex, userAgentVersion: AccountMonitor.ua, now: now)
         }
     }
 
@@ -636,6 +722,8 @@ final class AccountMonitor: ObservableObject, Identifiable {
             return false
         }()
 
+        // A held plan's numbers are frozen: no threshold or forecast alerts from them.
+        guard countsInPool else { return }
         notifier.evaluate(
             snapshot: snap, fiveHourVerdict: fiveHourVerdict, now: now, accountLabel: notificationLabel)
     }
@@ -721,6 +809,8 @@ final class AccountMonitor: ObservableObject, Identifiable {
     // MARK: - Attribution (computed lazily on popover open, throttled)
 
     #if DEBUG
+    func setDemoStanding(_ standing: AccountStanding?) { lastStanding = standing }
+
     func setDemoReport(_ report: UsageReport, range: AttributionRange, page: Int = 0) {
         transcripts.setDemoReport(report, range: range, span: interval(range: range, page: page))
     }

@@ -126,6 +126,16 @@ final class ProxyHub: ObservableObject {
 
     /// The full usage payload for one login, through the proxy's `api-call`.
     func usage(authIndex: String, userAgentVersion: String, now: Date = Date()) async throws -> UsageSnapshot {
+        try await apiCall(now: now) { try await $0.usage(authIndex: authIndex, userAgentVersion: userAgentVersion) }
+    }
+
+    /// The login's plan and billing state, through the proxy's `api-call`.
+    func standing(authIndex: String, userAgentVersion: String, now: Date = Date()) async throws -> AccountStanding {
+        try await apiCall(now: now) { try await $0.standing(authIndex: authIndex, userAgentVersion: userAgentVersion, now: now) }
+    }
+
+    /// One `api-call`, held off during a ban or after a rejected key.
+    private func apiCall<T>(now: Date, _ call: (CLIProxyClient) async throws -> T) async throws -> T {
         guard let config else { throw UsageError.proxyLoginGone }
         if case .proxyKeyRejected? = lastError { throw UsageError.proxyKeyRejected }
         // Every call during a ban extends it, whichever endpoint it hits.
@@ -133,8 +143,7 @@ final class ProxyHub: ObservableObject {
             throw UsageError.proxyBanned(retryAfter: bannedUntil.timeIntervalSince(now))
         }
         do {
-            return try await CLIProxyClient(config: config)
-                .usage(authIndex: authIndex, userAgentVersion: userAgentVersion)
+            return try await call(CLIProxyClient(config: config))
         } catch let error as UsageError {
             guard self.config == config else { throw error }
             switch error {

@@ -18,6 +18,21 @@ if CommandLine.arguments.contains("--accounts") {
     }
     exit(0)
 }
+// `--standing` asks /api/oauth/profile for each local login's plan and billing state.
+// One profile call per login. Prints no token.
+if CommandLine.arguments.contains("--standing") {
+    for account in AccountDiscovery.discover() {
+        do {
+            let creds = try SecurityToolCredentialSource(service: account.service).load()
+            let s = try await ProfileClient(userAgentVersion: ClaudeCodeVersion.detect() ?? UsageClient.defaultUserAgentVersion)
+                .fetch(token: creds.accessToken)
+            print("\(account.id)  \(account.email ?? "-")  \(s.status.rawValue)  plan=\(s.plan.label ?? "-")  pool=\(s.countsInPool)  invoice=\(s.invoiceURL == nil ? "no" : "yes")")
+        } catch {
+            print("\(account.id)  \(account.email ?? "-")  failed: \(error)")
+        }
+    }
+    exit(0)
+}
 // `--via-claude [config dir]` asks Claude Code for usage (`get_usage`), the way the app does
 // with Settings > Usage source > Claude Code. cclimit reads no token. One usage call.
 if let flag = CommandLine.arguments.firstIndex(of: "--via-claude") {

@@ -49,6 +49,24 @@ final class Notifier {
         }
     }
 
+    /// One notification when a plan stops being paid for, again only after it recovered.
+    func standingChanged(_ standing: AccountStanding, accountLabel: String?) {
+        guard available else { return }
+        let key = "notified\(keySuffix).standing"
+        guard let short = standing.shortMessage, let message = standing.message else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        guard defaults.string(forKey: key) != standing.status.rawValue else { return }
+        defaults.set(standing.status.rawValue, forKey: key)
+        requestAuthorizationIfNeeded()
+        let content = UNMutableNotificationContent()
+        content.title = accountLabel.map { "\($0): \(short)" } ?? short
+        content.body = message
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "standing" + keySuffix, content: content, trigger: nil))
+    }
+
     private func check(window: UsageWindow?, name: String, key: String) {
         guard
             let window,
