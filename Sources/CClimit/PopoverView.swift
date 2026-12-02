@@ -611,7 +611,7 @@ private struct MiniMeter: View {
                 .fixedSize()
             UsageBar(value: value, projected: projection?.atReset, height: 4)
                 .onHover { inside in
-                    // The name line is short: "Week runs out from Thu 17:00".
+                    // The name line is short: "Week runs out between Thu 17:00 and Fri 02:00".
                     let forecast = (ForecastStyle(rawValue: styleRaw)?.showsBars ?? true)
                         ? ForecastStyle.help(projection, current: value, now: now) : nil
                     onHover(inside ? forecast.map { "\(label) " + $0.replacingOccurrences(of: "At this pace, ", with: "") } : nil)
@@ -1346,16 +1346,15 @@ enum ForecastStyle: String, CaseIterable, Identifiable {
         }
     }
 
-    /// "At this pace, runs out around 17:20": only when the wall lands before the reset.
+    /// "At this pace, runs out around 17:20" or "between 19:00 and 22:00": only when the
+    /// wall lands before the reset.
     static func warning(_ projection: Projection?, now: Date) -> String? {
         switch projection?.wall {
         case .at(let date):
             guard date > now else { return nil }
             return "At this pace, runs out around \(Format.clockTime(date))"
-        case .between(let earliest, _):
-            return earliest <= now
-                ? "At this pace, runs out before it resets"
-                : "At this pace, runs out from \(Format.resetStamp(earliest, now: now))"
+        case .between(let earliest, let latest):
+            return "At this pace, runs out \(Format.etaRange(earliest: earliest, latest: latest, now: now))"
         case .reached, nil:
             return nil
         }

@@ -43,29 +43,34 @@ public enum Format {
         return "\(weekday(date)) \(time)"
     }
 
-    /// Renders a forecast band at the precision it deserves: a tight band (≤1 h) reads
-    /// "≈ today 18:00", a same-day band "today 14:00–17:00", a cross-day band
-    /// "Thu 22:00 – Fri 09:00", and anything wider than two days falls back to day
-    /// names ("Thu–Sat") — hour stamps on a band that wide would be false precision.
+    /// Renders a forecast band as words that follow "runs out", at the precision the band
+    /// deserves: a tight band (1 h or less) reads "around 18:00", a same-day band
+    /// "between 14:00 and 17:00", a cross-day band "between 22:00 and tomorrow 09:00",
+    /// and a band wider than two days "between Thu and Sat". Hour stamps on a band
+    /// that wide would be false precision. A day other than today is named.
     public static func etaRange(earliest: Date, latest: Date, now: Date = Date()) -> String {
-        // The band has already begun — a clock stamp would point at the past.
+        // The band has already begun: a clock stamp would point at the past.
         if earliest <= now {
             return "within \(countdown(to: latest, from: now))"
         }
         let span = latest.timeIntervalSince(earliest)
         let dayE = relativeDay(earliest, now: now)
         let dayL = relativeDay(latest, now: now)
+        func stamp(_ date: Date, _ day: String) -> String {
+            day == "today" ? clockTime(date) : "\(day) \(clockTime(date))"
+        }
 
         if span > 48 * 3600 {
-            return dayE == dayL ? dayE : "\(dayE)–\(dayL)"
+            return dayE == dayL ? "on \(dayE)" : "between \(dayE) and \(dayL)"
         }
         if span <= 3600 {
-            return "≈ \(dayE) \(clockTime(earliest))"
+            return "around \(stamp(earliest, dayE))"
         }
         if Calendar.current.isDate(earliest, inSameDayAs: latest) {
-            return "\(dayE) \(clockTime(earliest))–\(clockTime(latest))"
+            let range = "between \(clockTime(earliest)) and \(clockTime(latest))"
+            return dayE == "today" ? range : "\(dayE) \(range)"
         }
-        return "\(dayE) \(clockTime(earliest)) – \(dayL) \(clockTime(latest))"
+        return "between \(stamp(earliest, dayE)) and \(stamp(latest, dayL))"
     }
 
     /// "today" / "tomorrow" / "Thu".

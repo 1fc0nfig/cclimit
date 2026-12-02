@@ -44,7 +44,7 @@ final class FormattingTests: XCTestCase {
     func testEtaRangeTightBandReadsAsSingleEstimate() {
         let eta = at(minutes: 3 * 60)
         let text = Format.etaRange(earliest: eta, latest: eta, now: now)
-        XCTAssertTrue(text.hasPrefix("≈"), "tight band should read as one estimate: \(text)")
+        XCTAssertTrue(text.hasPrefix("around"), "tight band should read as one estimate: \(text)")
         XCTAssertTrue(text.contains(Format.clockTime(eta)))
     }
 
@@ -52,16 +52,14 @@ final class FormattingTests: XCTestCase {
         let earliest = at(minutes: 2 * 60)
         let latest = at(minutes: 5 * 60)
         let text = Format.etaRange(earliest: earliest, latest: latest, now: now)
-        XCTAssertTrue(text.contains("today"), text)
-        XCTAssertTrue(text.contains(Format.clockTime(earliest)), text)
-        XCTAssertTrue(text.contains(Format.clockTime(latest)), text)
+        XCTAssertEqual(text, "between \(Format.clockTime(earliest)) and \(Format.clockTime(latest))")
     }
 
     func testEtaRangeCrossDayNamesBothDays() {
         let earliest = at(minutes: 12 * 60)
         let latest = at(minutes: 36 * 60)
         let text = Format.etaRange(earliest: earliest, latest: latest, now: now)
-        XCTAssertTrue(text.contains("today"), text)
+        XCTAssertTrue(text.hasPrefix("between \(Format.clockTime(earliest)) and "), text)
         XCTAssertTrue(text.contains("tomorrow"), text)
     }
 
