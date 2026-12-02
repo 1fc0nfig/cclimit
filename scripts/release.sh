@@ -13,7 +13,8 @@
 # The app and the disk image are Developer ID signed and notarized, so they open on other
 # Macs without a Gatekeeper warning. Needs a "Developer ID Application" cert in the login
 # Keychain and the notary profile (see scripts/notarize.sh). ALLOW_DEV_SIGN=1 skips both,
-# for a test release only.
+# for a test release only. SKIP_NOTARIZE=1 keeps the Developer ID signature and skips
+# notarization, for when Apple's notary service refuses (an expired agreement).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +32,7 @@ mkdir -p "$DIST"
 
 DMG="$DIST/cclimit-$VERSION.dmg"
 NOTARIZE=1
+[ -n "${SKIP_NOTARIZE:-}" ] && NOTARIZE="" && echo "warning: SKIP_NOTARIZE set, the build is not notarized" >&2
 # Read the list first: `grep -q` exits on the first match, and under pipefail the SIGPIPE
 # that `security` then gets would read as "no cert".
 IDENTITIES="$(security find-identity -v -p codesigning)"
