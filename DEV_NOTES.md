@@ -96,3 +96,9 @@ Append-only log of decisions and why. Newest last. The full design notes live in
   A held account's frozen numbers raise no alerts or notifications. Settings has the Pay
   Invoice button too. A state change re-sorts visibility at once.
 - Debug: `cclimit-dump --standing`.
+
+## 2026-12-02: v0.2.4 shipped without notarization
+- **Found.** Apple's notary service answers 403: the developer agreement is missing or expired.
+  Only Matyas can accept it at developer.apple.com.
+- **Decided.** v0.2.4 ships Developer ID signed, not notarized, like v0.2.2 and v0.2.3.
+  `SKIP_NOTARIZE=1 scripts/release.sh` does this. Drop the switch once the agreement is signed.
