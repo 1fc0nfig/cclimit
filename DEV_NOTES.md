@@ -123,3 +123,4 @@ Append-only log of decisions and why. Newest last. The full design notes live in
 - **Limit.** Fable comes only from the usage endpoint. If Anthropic keeps that endpoint at 429,
   no source gives a fresh Fable number: the row is dimmed and labeled, not corrected.
 - Debug: `cclimit-dump --proxy <url> --probe`.
+- **Shipped as v0.2.5** (2026-12-04), Developer ID signed, not notarized: Apple still answers 403 on the agreement.
