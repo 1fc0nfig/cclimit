@@ -56,7 +56,8 @@ if let flag = CommandLine.arguments.firstIndex(of: "--via-claude") {
 }
 // `--proxy <url>` lists the CLI proxy's Claude logins with the usage it saw on their
 // traffic. The management key comes from CCLIMIT_PROXY_KEY. `--full` also asks the proxy
-// for each login's usage payload: one usage-endpoint call per login.
+// for each login's usage payload: one usage-endpoint call per login. `--probe` sends the
+// 1-token header probe through the proxy instead (no usage-endpoint budget).
 if let flag = CommandLine.arguments.firstIndex(of: "--proxy"),
    CommandLine.arguments.indices.contains(flag + 1),
    let url = ProxyConfig.normalizedURL(CommandLine.arguments[flag + 1]),
@@ -66,6 +67,13 @@ if let flag = CommandLine.arguments.firstIndex(of: "--proxy"),
         for login in try await client.logins() {
             let s = login.signals
             print("\(login.authIndex)  \(login.email ?? "-")  active=\(login.isActive)  5h=\(s?.fiveHour?.utilization.map { "\($0)%" } ?? "none")  weekly=\(s?.sevenDay?.utilization.map { "\($0)%" } ?? "-")  observed \(login.observedAt.map { "\($0)" } ?? "-")")
+            if CommandLine.arguments.contains("--probe") {
+                let ua = ClaudeCodeVersion.detect() ?? UsageClient.defaultUserAgentVersion
+                do {
+                    let p = try await client.probe(authIndex: login.authIndex, userAgentVersion: ua)
+                    print("    probe: 5h=\(p.fiveHour?.utilization.map { "\($0)%" } ?? "none")  weekly=\(p.sevenDay?.utilization ?? -1)%  resets \(p.sevenDay?.resetsAt.map { "\($0)" } ?? "-")")
+                } catch { print("    probe failed: \(error)") }
+            }
             if CommandLine.arguments.contains("--full") {
                 let ua = ClaudeCodeVersion.detect() ?? UsageClient.defaultUserAgentVersion
                 let full = try await client.usage(authIndex: login.authIndex, userAgentVersion: ua)

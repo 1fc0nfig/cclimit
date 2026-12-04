@@ -149,6 +149,9 @@ final class AccountMonitor: ObservableObject, Identifiable {
     /// Consecutive 429s from the usage endpoint — drives the escalating backoff, since each
     /// contact re-triggers its penalty and retrying at a fixed cadence never lets it recover.
     private var perModelConsecutive429 = 0
+    /// Why the last supplement fetch failed, nil after a success. Shown in the stale note,
+    /// so a frozen per-model number says why it is frozen.
+    @Published private(set) var perModelFailure: String?
     private var credentials: ChainedCredentialSource
     private let standingFile: URL
     /// When the profile may be asked again after a failed check.
@@ -309,7 +312,9 @@ final class AccountMonitor: ObservableObject, Identifiable {
     func perModelStaleNote(now: Date = Date()) -> String? {
         guard let updated = perModelUpdated else { return nil }
         guard now.timeIntervalSince(updated) > perModelRefreshInterval + 120 else { return nil }
-        return "updated \(Format.staleness(since: updated, now: now))"
+        let age = "updated \(Format.staleness(since: updated, now: now))"
+        guard let perModelFailure else { return age }
+        return "\(age) · \(perModelFailure)"
     }
 
     var policy: PollPolicy {
@@ -327,6 +332,17 @@ final class AccountMonitor: ObservableObject, Identifiable {
     }
 
     static let claudeCodeInterval: TimeInterval = 10 * 60
+
+    /// A short reason for the stale note under per-model rows.
+    static func failureNote(_ error: UsageError) -> String {
+        switch error {
+        case .rateLimited: return "rate limited"
+        case .unauthorized: return "token expired"
+        case .forbidden: return "access refused"
+        case .offline: return "offline"
+        default: return "read failed"
+        }
+    }
 
     /// Settings > General > Usage source. "claudeCode" asks Claude Code for every reading and
     /// never reads the Keychain. "direct" (the default) reads Claude Code's token for the
@@ -385,6 +401,9 @@ final class AccountMonitor: ObservableObject, Identifiable {
         Log.poll.notice("[\(self.accountID, privacy: .public)] manual refresh")
         guard isRunning else { return }
         isRefreshing = true
+        // The user asked for fresh numbers: the per-model fetch goes too, backoff or not.
+        // One call per click cannot keep the endpoint's penalty hot.
+        perModelNextFetch = nil
         requestPoll()
     }
 
@@ -438,8 +457,10 @@ final class AccountMonitor: ObservableObject, Identifiable {
 
     func pollOnce() async {
         if let index = account.proxyAuthIndex, ProxyHub.shared.isConfigured {
-            await pollThroughProxy(authIndex: index)
-            return
+            // A login that also lives on this Mac reads directly whenever the proxy has no
+            // fresh numbers for it: Claude Code may talk to Anthropic without the proxy, and
+            // then the proxy's last headers freeze while the real usage moves on.
+            if await pollThroughProxy(authIndex: index) { return }
         }
         if account.isProxyOnly {
             // The proxy was disconnected. Discovery drops this account at its next run.
@@ -558,43 +579,74 @@ final class AccountMonitor: ObservableObject, Identifiable {
     /// on real traffic, at no cost. The full payload (per-model windows, and fresh numbers
     /// when no traffic went through for a while) comes from `api-call` on the supplement's
     /// schedule and backoff. Whichever of the two is newer gives 5h and weekly.
-    private func pollThroughProxy(authIndex: String) async {
+    /// Returns false when a login with a local token should read directly instead: the
+    /// proxy has not seen its traffic recently, or the proxy failed.
+    @discardableResult
+    private func pollThroughProxy(authIndex: String) async -> Bool {
         let now = Date()
         let hub = ProxyHub.shared
+        let hasLocalToken = !account.isProxyOnly
         do {
             guard let login = try await hub.logins(now: now).first(where: { $0.authIndex == authIndex }) else {
                 throw UsageError.proxyLoginGone
             }
-            guard !Task.isCancelled else { return }
-            let signals = login.signals.map { Self.expiringPastResets($0, now: now) }
+            guard !Task.isCancelled else { return true }
+            if ProxyFreshness.readsDirectly(hasLocalToken: hasLocalToken, observedAt: login.observedAt, now: now) {
+                Log.poll.notice("[\(self.accountID, privacy: .public)] proxy saw no traffic for \(login.observedAt.map { Int(now.timeIntervalSince($0)) } ?? -1, privacy: .public)s · reading directly")
+                return false
+            }
+            var signals = login.signals.map { Self.expiringPastResets($0, now: now) }
+            var observedAt = login.observedAt
+            if ProxyFreshness.isStale(observedAt: observedAt, now: now) {
+                // No traffic through the proxy lately: its headers are old. Ask for fresh
+                // ones with a 1-token message through the proxy, like the direct probe.
+                do {
+                    signals = try await hub.probe(authIndex: authIndex, userAgentVersion: AccountMonitor.ua, now: now)
+                    observedAt = now
+                    Log.poll.notice("[\(self.accountID, privacy: .public)] proxy probe 200 · weekly=\(signals?.sevenDay?.utilization ?? -1, privacy: .public)%")
+                } catch {
+                    Log.poll.notice("[\(self.accountID, privacy: .public)] proxy probe failed: \(String(describing: error), privacy: .public) · keeping old headers")
+                }
+                guard !Task.isCancelled else { return true }
+            }
             Log.poll.notice("[\(self.accountID, privacy: .public)] proxy · 5h=\(signals?.fiveHour?.utilization ?? -1, privacy: .public)% weekly=\(signals?.sevenDay?.utilization ?? -1, privacy: .public)% observed \(login.observedAt.map { Int(now.timeIntervalSince($0)) } ?? -1, privacy: .public)s ago")
             await updateSupplement(now: now) {
                 try await hub.usage(authIndex: authIndex, userAgentVersion: AccountMonitor.ua)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return true }
             let full = lastPerModelSnapshot.map { Self.expiringPastResets($0, now: now) }
             let merged: UsageSnapshot
+            // The numbers are as old as the source they came from, not as old as this poll.
+            let readingAt: Date?
             if let signals, let full {
-                let signalsNewer = (login.observedAt ?? .distantPast) > (perModelUpdated ?? .distantPast)
+                let signalsNewer = (observedAt ?? .distantPast) > (perModelUpdated ?? .distantPast)
                 merged = signalsNewer ? Self.combine(signals, with: full) : full
-            } else if let any = signals ?? full {
-                merged = any
+                readingAt = signalsNewer ? observedAt : perModelUpdated
+            } else if let signals {
+                merged = signals
+                readingAt = observedAt
+            } else if let full {
+                merged = full
+                readingAt = perModelUpdated
             } else {
                 // No traffic seen yet and no payload: nothing honest to show.
                 throw UsageError.schemaChanged("the proxy has no usage for this login yet")
             }
-            await apply(snapshot: merged, at: now)
+            await apply(snapshot: merged, at: now, readingAt: readingAt)
         } catch let error as UsageError {
             Log.poll.error("[\(self.accountID, privacy: .public)] proxy failed: \(String(describing: error), privacy: .public)")
+            if hasLocalToken { return false }
             apply(error: error)
         } catch {
+            if hasLocalToken { return false }
             health = .offline
             pollState.recordFailure()
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return true }
         await updateStanding(now: now) {
             try await hub.standing(authIndex: authIndex, userAgentVersion: AccountMonitor.ua, now: now)
         }
+        return true
     }
 
     /// A window read some time ago may have reset since. Past its reset it holds nothing.
@@ -620,7 +672,13 @@ final class AccountMonitor: ObservableObject, Identifiable {
         guard let claudeCode else { return try await client.fetch(token: token) }
         do {
             return try await claudeCode.fetch().snapshot
-        } catch UsageError.claudeCodeNotFound {
+        } catch UsageError.rateLimited(let retryAfter) {
+            // The endpoint itself refused: a direct call would only hit the same penalty.
+            throw UsageError.rateLimited(retryAfter: retryAfter)
+        } catch {
+            // Claude Code could not answer (not found, broken output, another login, an API
+            // key in its settings). The token answers the same question directly.
+            Log.poll.notice("[\(self.accountID, privacy: .public)] supplement via Claude Code failed: \(String(describing: error), privacy: .public) · asking directly")
             return try await client.fetch(token: token)
         }
     }
@@ -635,7 +693,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
     ) async -> UsageSnapshot {
         await updateSupplement(now: now) { try await self.fetchSupplement(token: token) }
         if Task.isCancelled { return probeSnap }
-        return Self.combine(probeSnap, with: lastPerModelSnapshot)
+        return Self.combine(probeSnap, with: lastPerModelSnapshot.map { Self.expiringPastResets($0, now: now) })
     }
 
     /// Fetches the full usage payload when it is due, and schedules the next fetch from the
@@ -648,12 +706,14 @@ final class AccountMonitor: ObservableObject, Identifiable {
                 if Task.isCancelled { return }
                 lastPerModelSnapshot = full
                 perModelUpdated = now
+                perModelFailure = nil
                 perModelConsecutive429 = 0
                 perModelStore.save(full, at: now)
                 perModelNextFetch = now.addingTimeInterval(perModelRefreshInterval)
                 Log.poll.notice("[\(self.accountID, privacy: .public)] supplement 200 · models=[\(full.perModelWindows.map(\.name).joined(separator: ","), privacy: .public)]")
             } catch let error as UsageError {
                 let wait: TimeInterval
+                perModelFailure = Self.failureNote(error)
                 if case .rateLimited(let retryAfter) = error {
                     perModelConsecutive429 += 1
                     // This endpoint RE-TRIGGERS its penalty on any contact — a clean retry after
@@ -674,6 +734,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
                 }
                 perModelNextFetch = now.addingTimeInterval(wait)
             } catch {
+                perModelFailure = "fetch failed"
                 perModelNextFetch = now.addingTimeInterval(policy.idleInterval)
                 Log.poll.notice("[\(self.accountID, privacy: .public)] supplement failed: \(String(describing: error), privacy: .public)")
             }
@@ -694,11 +755,13 @@ final class AccountMonitor: ObservableObject, Identifiable {
             extraUsage: supplement.extraUsage)
     }
 
-    private func apply(snapshot snap: UsageSnapshot, at now: Date) async {
+    /// `readingAt` is when the numbers were read at the source, when that is older than this
+    /// poll (the proxy replays headers from its last traffic). The footer shows that age.
+    private func apply(snapshot snap: UsageSnapshot, at now: Date, readingAt: Date? = nil) async {
         // A stopped monitor's history may already be archived: do not recreate its files.
         guard !Task.isCancelled else { return }
         snapshot = snap
-        lastUpdated = now
+        lastUpdated = min(readingAt ?? now, now)
         health = .ok
         pollState.recordSuccess()
         rememberModelNames(snap.perModelWindows.map(\.name))
@@ -810,6 +873,12 @@ final class AccountMonitor: ObservableObject, Identifiable {
 
     #if DEBUG
     func setDemoStanding(_ standing: AccountStanding?) { lastStanding = standing }
+
+    /// Debug: a per-model reading frozen since `updated`, with the reason it is frozen.
+    func setDemoStalePerModel(updated: Date, failure: String) {
+        perModelUpdated = updated
+        perModelFailure = failure
+    }
 
     func setDemoReport(_ report: UsageReport, range: AttributionRange, page: Int = 0) {
         transcripts.setDemoReport(report, range: range, span: interval(range: range, page: page))

@@ -704,6 +704,10 @@ extension AppState {
             }
             switch account.id {
             case "aaaaaaaa":
+                // The reported case: Fable frozen for 18 h behind a rate limit.
+                monitor.setDemoStalePerModel(
+                    updated: now.addingTimeInterval(-(17 * 3600 + 50 * 60)),
+                    failure: AccountMonitor.failureNote(.rateLimited(retryAfter: nil)))
                 monitor.projections = [
                     SectionLayout.weekly: Projection(atReset: 63, wall: nil),
                     SectionLayout.modelID("Fable"): Projection(

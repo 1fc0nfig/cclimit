@@ -125,7 +125,8 @@ struct PopoverView: View {
         HStack(spacing: 8) {
             if let updated = state.lastUpdated {
                 Text(
-                    state.health.isError
+                    // Numbers older than half an hour are not "now", whatever the poll says.
+                    state.health.isError || now.timeIntervalSince(updated) > 30 * 60
                         ? "stale · \(Format.staleness(since: updated, now: now))"
                         : "updated \(Format.staleness(since: updated, now: now))"
                 )
@@ -333,13 +334,16 @@ private struct AccountDetail: View {
         default:
             if let name = SectionLayout.modelName(id) {
                 if let model = snap.perModelWindows.first(where: { $0.name == name }) {
+                    // An old reading must not pass for a current one: dim it and say so.
+                    let staleNote = monitor.perModelStaleNote(now: now)
                     WindowRow(
                         title: "Weekly · \(model.name)",
                         window: model.window,
                         now: now,
-                        badge: model.isActive ? "active" : nil,
-                        note: monitor.perModelStaleNote(now: now),
-                        projection: monitor.perModelStaleNote(now: now) == nil ? monitor.projections[id] : nil)
+                        badge: staleNote != nil ? "last known" : model.isActive ? "active" : nil,
+                        note: staleNote,
+                        projection: staleNote == nil ? monitor.projections[id] : nil,
+                        dimmed: staleNote != nil)
                 } else {
                     // Seen in a prior run but absent from the current snapshot: the per-model
                     // supplement (usage endpoint) hasn't answered yet — often because it's
@@ -743,6 +747,8 @@ private struct WindowRow: View {
     var projection: Projection? = nil
     /// A pooled row splits its bar into one slice per account. Empty draws one bar.
     var segments: [PoolSegment] = []
+    /// An old reading: the number and bar fade, so they never read as current.
+    var dimmed = false
     /// The forecast of the bar under the pointer, shown in place of the reset line.
     @State private var hoverText: String?
 
@@ -770,6 +776,7 @@ private struct WindowRow: View {
                     Text(Format.percent(utilization))
                         .font(.body.weight(.medium).monospacedDigit())
                         .foregroundStyle(UsageColor.number(utilization))
+                        .opacity(dimmed ? 0.45 : 1)
                 } else {
                     Text("—").foregroundStyle(.tertiary)
                 }
@@ -780,6 +787,7 @@ private struct WindowRow: View {
                 // A pool of one draws that account's own forecast.
                 let projection = segments.first?.projection ?? projection
                 UsageBar(value: window?.utilization, projected: projection?.atReset, height: 5)
+                    .opacity(dimmed ? 0.45 : 1)
                     .onHover { inside in
                         hoverText = inside && style.showsBars
                             ? ForecastStyle.help(projection, current: window?.utilization, now: now) : nil

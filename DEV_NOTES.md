@@ -102,3 +102,24 @@ Append-only log of decisions and why. Newest last. The full design notes live in
   Only Matyas can accept it at developer.apple.com.
 - **Decided.** v0.2.4 ships Developer ID signed, not notarized, like v0.2.2 and v0.2.3.
   `SKIP_NOTARIZE=1 scripts/release.sh` does this. Drop the switch once the agreement is signed.
+
+## 2026-12-04: frozen numbers shown as current
+- **Found.** A popover on another Mac showed weekly 72% and Fable 37% with "updated just now",
+  while Claude Code's `/usage` on the same account said 15% and 0%. Restart and refresh changed
+  nothing. Guessed cause, fitting every symptom: a local login that the proxy also holds read
+  only the proxy's last headers. When Claude Code talks to Anthropic without the proxy, those
+  headers freeze, and the footer still said "just now" because it showed the poll time.
+  Also found on this Mac: a Claude Code `get_usage` failure other than "not found" (here
+  `noCredentials`) never fell back to the direct call, so Fable froze for good.
+- **Decided.**
+  - `ProxyFreshness`: proxy headers older than 10 min are stale. A login with a local token
+    then reads directly (probe + supplement). A proxy-only login gets a 1-token header probe
+    sent through the proxy's `api-call` (`CLIProxyClient.probe`).
+  - The supplement falls back to the direct usage call on any Claude Code failure except 429.
+  - Manual refresh forces the supplement once, backoff or not.
+  - A cached supplement past its reset time counts as empty in direct mode too.
+  - The footer shows the age of the numbers, not of the poll, and says "stale" past 30 min.
+  - A per-model row older than its refresh cycle fades, shows "last known", and says why.
+- **Limit.** Fable comes only from the usage endpoint. If Anthropic keeps that endpoint at 429,
+  no source gives a fresh Fable number: the row is dimmed and labeled, not corrected.
+- Debug: `cclimit-dump --proxy <url> --probe`.

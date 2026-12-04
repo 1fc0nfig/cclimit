@@ -129,6 +129,11 @@ final class ProxyHub: ObservableObject {
         try await apiCall(now: now) { try await $0.usage(authIndex: authIndex, userAgentVersion: userAgentVersion) }
     }
 
+    /// 5h and weekly from a 1-token message sent through the proxy's `api-call`.
+    func probe(authIndex: String, userAgentVersion: String, now: Date = Date()) async throws -> UsageSnapshot {
+        try await apiCall(now: now) { try await $0.probe(authIndex: authIndex, userAgentVersion: userAgentVersion) }
+    }
+
     /// The login's plan and billing state, through the proxy's `api-call`.
     func standing(authIndex: String, userAgentVersion: String, now: Date = Date()) async throws -> AccountStanding {
         try await apiCall(now: now) { try await $0.standing(authIndex: authIndex, userAgentVersion: userAgentVersion, now: now) }

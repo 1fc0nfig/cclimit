@@ -93,23 +93,65 @@ public struct CLIProxyClient: Sendable {
         return try ProfileClient.standing(status: answer.status, body: answer.body, retryAfter: answer.retryAfter, now: now)
     }
 
-    /// Makes the proxy send a GET to an Anthropic endpoint with this login's token.
-    private func apiCall(authIndex: String, url: URL, userAgentVersion: String) async throws -> Data {
+    /// 5h and weekly from the rate-limit headers of a 1-token message sent with this login's
+    /// token: the same probe the direct mode sends. It rides the message limit, not the usage
+    /// endpoint's small budget, so it gives fresh numbers when the proxy saw no traffic.
+    public func probe(authIndex: String, userAgentVersion: String) async throws -> UsageSnapshot {
+        let local = RateLimitProbe.request(token: "$TOKEN$", userAgentVersion: userAgentVersion)
+        let payload = local.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let data = try await apiCall(
+            authIndex: authIndex, url: RateLimitProbe.endpoint, userAgentVersion: userAgentVersion,
+            method: "POST", extraHeaders: ["anthropic-version": "2023-06-01", "x-app": "cli",
+                                            "Content-Type": "application/json"],
+            payload: payload)
+        return try Self.parseProbe(data)
+    }
+
+    static func parseProbe(_ data: Data) throws -> UsageSnapshot {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw UsageError.schemaChanged("proxy api-call answer is not JSON")
+        }
+        let answer = try unwrapAPICall(data)
+        switch answer.status {
+        case 200: break
+        case 401: throw UsageError.unauthorized
+        case 403: throw UsageError.forbidden
+        case 429: throw UsageError.rateLimited(retryAfter: answer.retryAfter)
+        default: throw UsageError.schemaChanged("probe via proxy: HTTP \(answer.status)")
+        }
+        var headers: [String: String] = [:]
+        for (key, value) in root["header"] as? [String: Any] ?? [:] {
+            if let text = (value as? [String])?.first ?? (value as? String) { headers[key] = text }
+        }
+        guard let snapshot = RateLimitProbe.snapshot(headers: headers) else {
+            throw UsageError.schemaChanged("probe via proxy: no unified rate-limit headers")
+        }
+        return snapshot
+    }
+
+    /// Makes the proxy call an Anthropic endpoint with this login's token.
+    private func apiCall(
+        authIndex: String, url: URL, userAgentVersion: String, method: String = "GET",
+        extraHeaders: [String: String] = [:], payload: String? = nil
+    ) async throws -> Data {
         var request = request("api-call")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // `$TOKEN$` is the proxy's placeholder for the login's access token.
-        let body: [String: Any] = [
-            "auth_index": authIndex,
-            "method": "GET",
-            "url": url.absoluteString,
-            "header": [
-                "Authorization": "Bearer $TOKEN$",
-                "anthropic-beta": "oauth-2025-04-20",
-                "User-Agent": UsageClient.userAgent(version: userAgentVersion),
-                "Accept": "application/json, text/plain, */*",
-            ],
+        var header: [String: String] = [
+            "Authorization": "Bearer $TOKEN$",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": UsageClient.userAgent(version: userAgentVersion),
+            "Accept": "application/json, text/plain, */*",
         ]
+        header.merge(extraHeaders) { _, new in new }
+        var body: [String: Any] = [
+            "auth_index": authIndex,
+            "method": method,
+            "url": url.absoluteString,
+            "header": header,
+        ]
+        if let payload { body["data"] = payload }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         return try await send(request)
     }
