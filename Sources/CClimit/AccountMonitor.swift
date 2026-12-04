@@ -609,7 +609,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
                 }
                 guard !Task.isCancelled else { return true }
             }
-            Log.poll.notice("[\(self.accountID, privacy: .public)] proxy · 5h=\(signals?.fiveHour?.utilization ?? -1, privacy: .public)% weekly=\(signals?.sevenDay?.utilization ?? -1, privacy: .public)% observed \(login.observedAt.map { Int(now.timeIntervalSince($0)) } ?? -1, privacy: .public)s ago")
+            Log.poll.notice("[\(self.accountID, privacy: .public)] proxy · 5h=\(signals?.fiveHour?.utilization ?? -1, privacy: .public)% weekly=\(signals?.sevenDay?.utilization ?? -1, privacy: .public)% observed \(observedAt.map { Int(now.timeIntervalSince($0)) } ?? -1, privacy: .public)s ago")
             await updateSupplement(now: now) {
                 try await hub.usage(authIndex: authIndex, userAgentVersion: AccountMonitor.ua)
             }
