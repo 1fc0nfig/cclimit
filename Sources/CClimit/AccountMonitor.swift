@@ -30,7 +30,7 @@ enum Health: Equatable {
         case .starting, .ok: return nil
         case .noCredentials: return "Not signed in"
         case .credentialAccessDenied: return "Keychain access denied"
-        case .unauthorized: return "Token expired"
+        case .unauthorized: return "Signed out"
         case .forbidden: return "No usage access"
         case .rateLimited: return "Rate limited"
         case .offline: return "Offline"
@@ -52,7 +52,7 @@ enum Health: Equatable {
         case .credentialAccessDenied:
             return "Keychain access was denied. cclimit only reads the token Claude Code already stores — re-grant access, or log in via `claude` to create ~/.claude/.credentials.json."
         case .unauthorized:
-            return "Token expired. Use `claude` once to refresh it — cclimit picks it up automatically."
+            return "Claude Code could not renew this login. Run `claude`, then `/login` to sign in again."
         case .forbidden:
             return "This token can't read usage (missing user:profile scope). Log in with `claude`, not `claude setup-token`."
         case .rateLimited(let retryAfter):
@@ -291,7 +291,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
             ?? "Claude Code with this account"
         switch health {
         case .unauthorized:
-            return "Token expired. Run \(command) once to refresh it — cclimit picks it up automatically."
+            return "Claude Code could not renew this login. Run \(command), then `/login` to sign in again."
         case .noCredentials:
             return "This login is gone from the Keychain. Run \(command) and log in again."
         default:
@@ -492,6 +492,11 @@ final class AccountMonitor: ObservableObject, Identifiable {
             }
         }
 
+        // Claude Code renews its token only when it runs with this login. When its traffic
+        // goes elsewhere (a CLI proxy, another Mac), the stored token expires and stays
+        // expired. Start Claude Code once: it renews the token and answers with a reading.
+        if creds.isExpired(), await renewThroughClaudeCode(reason: "stored token expired") { return }
+
         let now = Date()
         do {
             // Primary: header-driven 5h + weekly. This is the poll that must not be starved.
@@ -510,6 +515,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
             if case .unauthorized = error {
                 // Token the store gave us is stale — drop it so the next cycle re-reads.
                 cachedCredentials = nil
+                if await renewThroughClaudeCode(reason: "probe 401") { return }
             }
             Log.poll.error("[\(self.accountID, privacy: .public)] probe failed: \(String(describing: error), privacy: .public)")
             apply(error: error)
@@ -558,14 +564,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
                 return
             }
             let reading = try await claudeCode.fetch()
-            // Stopped while Claude Code answered (hidden, removed, replaced): write nothing.
-            guard !Task.isCancelled else { return }
-            let snap = reading.snapshot
-            Log.poll.notice("[\(self.accountID, privacy: .public)] claude get_usage · 5h=\(snap.fiveHour?.utilization ?? -1, privacy: .public)% weekly=\(snap.sevenDay?.utilization ?? -1, privacy: .public)% models=[\(snap.perModelWindows.map(\.name).joined(separator: ","), privacy: .public)]")
-            lastPerModelSnapshot = snap
-            perModelUpdated = now
-            perModelStore.save(snap, at: now)
-            await apply(snapshot: snap, at: now)
+            await apply(reading: reading, at: now)
         } catch let error as UsageError {
             Log.poll.error("[\(self.accountID, privacy: .public)] claude get_usage failed: \(String(describing: error), privacy: .public)")
             apply(error: error)
@@ -573,6 +572,36 @@ final class AccountMonitor: ObservableObject, Identifiable {
             health = .offline
             pollState.recordFailure()
         }
+    }
+
+    /// Starts Claude Code for this login once. Claude Code renews an expired token itself and
+    /// stores it where it keeps it, so cclimit still writes nothing. The answer is a full
+    /// reading. The next poll reads the renewed token and goes back to the fast probe.
+    /// Returns false when Claude Code could not answer: the caller shows the 401 as before.
+    private func renewThroughClaudeCode(reason: String) async -> Bool {
+        guard let claudeCode else { return false }
+        Log.poll.notice("[\(self.accountID, privacy: .public)] \(reason, privacy: .public) · renewing through Claude Code")
+        let now = Date()
+        do {
+            let reading = try await claudeCode.fetch()
+            cachedCredentials = nil
+            await apply(reading: reading, at: now)
+            return true
+        } catch {
+            Log.poll.error("[\(self.accountID, privacy: .public)] renewal through Claude Code failed: \(String(describing: error), privacy: .public)")
+            return false
+        }
+    }
+
+    private func apply(reading: ClaudeCodeUsageSource.Reading, at now: Date) async {
+        // Stopped while Claude Code answered (hidden, removed, replaced): write nothing.
+        guard !Task.isCancelled else { return }
+        let snap = reading.snapshot
+        Log.poll.notice("[\(self.accountID, privacy: .public)] claude get_usage · 5h=\(snap.fiveHour?.utilization ?? -1, privacy: .public)% weekly=\(snap.sevenDay?.utilization ?? -1, privacy: .public)% models=[\(snap.perModelWindows.map(\.name).joined(separator: ","), privacy: .public)]")
+        lastPerModelSnapshot = snap
+        perModelUpdated = now
+        perModelStore.save(snap, at: now)
+        await apply(snapshot: snap, at: now)
     }
 
     /// One reading through the CLI proxy. 5h and weekly come from the headers the proxy saw

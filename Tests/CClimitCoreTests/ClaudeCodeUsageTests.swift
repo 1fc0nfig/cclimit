@@ -72,6 +72,13 @@ final class ClaudeCodeUsageTests: XCTestCase {
         XCTAssertEqual(ClaudeCodeUsageSource.environment(configDir: work)["CLAUDE_CONFIG_DIR"], work.path)
         XCTAssertNil(ClaudeCodeUsageSource.environment(configDir: nil)["CLAUDE_CONFIG_DIR"])
         XCTAssertEqual(ClaudeCodeUsageSource.environment(configDir: nil)["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
+        // A proxied parent shell must not make the child answer for the proxy's account.
+        setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8317", 1)
+        setenv("ANTHROPIC_AUTH_TOKEN", "proxy-key", 1)
+        defer { unsetenv("ANTHROPIC_BASE_URL"); unsetenv("ANTHROPIC_AUTH_TOKEN") }
+        let env = ClaudeCodeUsageSource.environment(configDir: nil)
+        XCTAssertNil(env["ANTHROPIC_BASE_URL"])
+        XCTAssertNil(env["ANTHROPIC_AUTH_TOKEN"])
         XCTAssertTrue(ClaudeCodeUsageSource.arguments.contains("--no-session-persistence"))
     }
 }

@@ -124,3 +124,19 @@ Append-only log of decisions and why. Newest last. The full design notes live in
   no source gives a fresh Fable number: the row is dimmed and labeled, not corrected.
 - Debug: `cclimit-dump --proxy <url> --probe`.
 - **Shipped as v0.2.5** (2026-12-04), Developer ID signed, not notarized: Apple still answers 403 on the agreement.
+
+## 2026-12-15: a login whose token never renews
+- **Found.** The popover said "Token expired" and showed numbers 21 h old. The default login's
+  Keychain token expired on 2026-12-12 and stayed expired. Matyas's Claude Code sessions talk to
+  Anthropic through the CLI proxy, so Claude Code never used that token and never renewed it.
+  The direct probe got 401 at every poll. One `claude` run with the app's environment renewed it
+  at once (checked: expiry moved from Dec 12 to Dec 15 17:34).
+- **Decided.** cclimit renews the token itself, through Claude Code. When the stored token is
+  past its expiry, or the probe gets 401, the monitor starts Claude Code once (`get_usage`).
+  Claude Code renews and stores the token, so cclimit still writes nothing. The answer is a full
+  reading, and the next poll uses the fast probe again.
+- The Claude Code child no longer inherits `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+  `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. From a proxied shell it would answer for the
+  proxy's account and renew nothing.
+- A 401 now shows only when Claude Code cannot renew the login either. The text says to sign in
+  again with `/login`, not to "use `claude` once".

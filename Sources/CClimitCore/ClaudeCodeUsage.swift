@@ -57,6 +57,11 @@ public struct ClaudeCodeUsageSource: Sendable {
         // must not leak its own config dir or nesting markers into the child.
         env["CLAUDECODE"] = nil
         env["CLAUDE_CODE_ENTRYPOINT"] = nil
+        // A proxy or API key from the parent would answer for another account, and the
+        // login's own token would never get renewed.
+        for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            env[key] = nil
+        }
         if let configDir {
             env["CLAUDE_CONFIG_DIR"] = configDir.path
         } else {
